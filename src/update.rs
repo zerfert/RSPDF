@@ -1,6 +1,6 @@
 //! Verified Windows x64 update metadata and payloads. A provisioning build must
 //! pin a production public key before any request can be made.
-use crate::{engine::Cancellation, native_pdfium::sha256_reader};
+use crate::{engine::Cancellation, pdfium_loader::sha256_reader};
 use semver::Version;
 use serde::Deserialize;
 use std::ffi::c_void;

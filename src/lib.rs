@@ -9,8 +9,10 @@ pub mod encode;
 pub mod engine;
 #[cfg(windows)]
 pub mod experimental_qpdf;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 pub mod native_pdfium;
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
+mod pdfium_loader;
 pub mod png;
 #[cfg(windows)]
 pub mod sandbox;

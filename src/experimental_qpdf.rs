@@ -1,7 +1,7 @@
 use crate::{
     auxiliary_client::AuxiliaryEngine,
     engine::{Cancellation, Password, PdfDocument, PdfError},
-    native_pdfium::sha256_reader,
+    pdfium_loader::sha256_reader,
     sandbox::{ChildJob, PortableContainer, interrupt_process, spawn_profile_args},
     transaction::{
         FileIdentity, discard_output, held_file_matches, identity_file, pin_output_directory,

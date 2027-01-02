@@ -5,12 +5,12 @@ use crate::engine::{
     PdfDocument, PdfEngine, PdfError, TextAlign, TextFont, TextOverlay, image_dimensions, raster,
 };
 use crate::engine::{ObjectLayers, TextStyleEdit};
+use crate::pdfium_loader::{Library, verify_library};
 use crate::text::{MAX_CHARS_PER_PAGE, TextChar, TextPage, TextRect};
 use std::cell::RefCell;
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_ulong, c_void};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::os::windows::ffi::OsStrExt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null, null_mut};
 use std::rc::{Rc, Weak};
@@ -19,16 +19,14 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
-const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
-/// Pinned SHA-256 of the verified PDFium 161.0.8206 x64 DLL.
-const PDFIUM_SHA256: [u8; 32] = [
-    0x6c, 0xf5, 0x59, 0xf7, 0xcf, 0xc9, 0xb7, 0x80, 0x80, 0x2a, 0x24, 0x16, 0x49, 0x4b, 0x3b, 0x30,
-    0x43, 0xf6, 0x7b, 0xe8, 0xe0, 0x9b, 0x08, 0x03, 0x7a, 0x3b, 0x35, 0xe6, 0xa7, 0x00, 0x2f, 0x8b,
-];
-const PE_MACHINE_AMD64: u16 = 0x8664;
-const MAX_LIBRARY_BYTES: u64 = 64 * 1024 * 1024;
-const MIN_LIBRARY_BYTES: u64 = 1024;
+#[cfg(windows)]
+use crate::encode::encode_jpeg_memory;
+
+/// JPEG recompression needs a platform encoder, which only Windows has so far.
+#[cfg(not(windows))]
+fn encode_jpeg_memory(_: i32, _: i32, _: &[u8], _: u8) -> Result<Vec<u8>, String> {
+    Err("Image compression is not available on this platform yet".into())
+}
 
 type Handle = *mut c_void;
 type Close = unsafe extern "system" fn(Handle);
@@ -37,7 +35,7 @@ type Close = unsafe extern "system" fn(Handle);
 #[allow(dead_code)]
 struct FileWrite {
     version: i32,
-    write_block: unsafe extern "C" fn(*mut FileWrite, *const c_void, u32) -> i32,
+    write_block: unsafe extern "C" fn(*mut FileWrite, *const c_void, c_ulong) -> i32,
 }
 
 #[repr(C)]
@@ -77,8 +75,8 @@ struct FsMatrix {
 
 #[repr(C)]
 struct JpegFileAccess {
-    file_len: u32,
-    get_block: extern "C" fn(*mut c_void, u32, *mut u8, u32) -> i32,
+    file_len: c_ulong,
+    get_block: extern "C" fn(*mut c_void, c_ulong, *mut u8, c_ulong) -> i32,
     param: *mut c_void,
 }
 
@@ -86,7 +84,12 @@ struct JpegSource<'a> {
     data: &'a [u8],
 }
 
-extern "C" fn jpeg_get_block(param: *mut c_void, position: u32, buffer: *mut u8, size: u32) -> i32 {
+extern "C" fn jpeg_get_block(
+    param: *mut c_void,
+    position: c_ulong,
+    buffer: *mut u8,
+    size: c_ulong,
+) -> i32 {
     if param.is_null() || buffer.is_null() || size == 0 {
         return 0;
     }
@@ -121,7 +124,7 @@ struct FsQuadPointsF {
 unsafe extern "C" fn write_copy_block(
     interface: *mut FileWrite,
     data: *const c_void,
-    size: u32,
+    size: c_ulong,
 ) -> i32 {
     // SAFETY: PDFium receives CopyWriter's first field and calls synchronously
     // with a buffer valid for size bytes for the duration of this callback.
@@ -132,7 +135,7 @@ unsafe extern "C" fn write_copy_block(
     if size == 0 {
         return 1;
     }
-    if data.is_null() || u64::from(size) > isize::MAX as u64 {
+    if data.is_null() || size as usize > isize::MAX as usize {
         writer.error = Some(std::io::Error::other("Invalid PDFium write block"));
         return 0;
     }
@@ -240,254 +243,6 @@ impl FormInfo {
     }
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
-    fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
-    fn FreeLibrary(module: Handle) -> i32;
-}
-
-#[link(name = "bcrypt")]
-unsafe extern "system" {
-    fn BCryptOpenAlgorithmProvider(
-        algorithm: *mut Handle,
-        identifier: *const u16,
-        implementation: *const u16,
-        flags: u32,
-    ) -> i32;
-    fn BCryptGetProperty(
-        object: Handle,
-        property: *const u16,
-        output: *mut u8,
-        output_len: u32,
-        result: *mut u32,
-        flags: u32,
-    ) -> i32;
-    fn BCryptCreateHash(
-        algorithm: Handle,
-        hash: *mut Handle,
-        object: *mut u8,
-        object_len: u32,
-        secret: *const u8,
-        secret_len: u32,
-        flags: u32,
-    ) -> i32;
-    fn BCryptHashData(hash: Handle, input: *mut u8, input_len: u32, flags: u32) -> i32;
-    fn BCryptFinishHash(hash: Handle, output: *mut u8, output_len: u32, flags: u32) -> i32;
-    fn BCryptDestroyHash(hash: Handle) -> i32;
-    fn BCryptCloseAlgorithmProvider(algorithm: Handle, flags: u32) -> i32;
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
-
-struct Algorithm(Handle);
-
-impl Drop for Algorithm {
-    fn drop(&mut self) {
-        // SAFETY: this handle came from BCryptOpenAlgorithmProvider.
-        unsafe {
-            BCryptCloseAlgorithmProvider(self.0, 0);
-        }
-    }
-}
-
-struct Hash(Handle);
-
-impl Drop for Hash {
-    fn drop(&mut self) {
-        // SAFETY: this handle came from BCryptCreateHash.
-        unsafe {
-            BCryptDestroyHash(self.0);
-        }
-    }
-}
-
-/// Computes SHA-256 through Windows CNG without custom cryptography.
-pub(crate) fn sha256_reader(reader: &mut impl Read) -> Result<[u8; 32], String> {
-    let identifier = wide("SHA256");
-    let mut provider: Handle = null_mut();
-    // SAFETY: identifier is NUL-terminated UTF-16 and provider is a valid out pointer.
-    let status =
-        unsafe { BCryptOpenAlgorithmProvider(&mut provider, identifier.as_ptr(), null(), 0) };
-    if status < 0 {
-        return Err(format!(
-            "Cannot open SHA-256 provider: 0x{:08X}",
-            status as u32
-        ));
-    }
-    let provider = Algorithm(provider);
-    let property = wide("ObjectLength");
-    let mut object_len = 0u32;
-    let mut result = 0u32;
-    // SAFETY: the output buffer matches its declared u32 length.
-    let status = unsafe {
-        BCryptGetProperty(
-            provider.0,
-            property.as_ptr(),
-            (&mut object_len as *mut u32).cast(),
-            4,
-            &mut result,
-            0,
-        )
-    };
-    if status < 0 || result != 4 || object_len == 0 || object_len > 64 * 1024 {
-        return Err(format!(
-            "Cannot query SHA-256 provider: 0x{:08X}",
-            status as u32
-        ));
-    }
-    let mut object = vec![0u8; object_len as usize];
-    let mut raw_hash: Handle = null_mut();
-    // SAFETY: object provides object_len writable bytes for the hash object.
-    let status = unsafe {
-        BCryptCreateHash(
-            provider.0,
-            &mut raw_hash,
-            object.as_mut_ptr(),
-            object_len,
-            null(),
-            0,
-            0,
-        )
-    };
-    if status < 0 {
-        return Err(format!(
-            "Cannot create SHA-256 hash: 0x{:08X}",
-            status as u32
-        ));
-    }
-    let hash = Hash(raw_hash);
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| format!("Cannot read PDFium DLL: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        let length = u32::try_from(read).map_err(|_| "Invalid hash chunk size".to_string())?;
-        // SAFETY: buffer holds at least `read` initialized bytes.
-        let status = unsafe { BCryptHashData(hash.0, buffer.as_mut_ptr(), length, 0) };
-        if status < 0 {
-            return Err(format!("Cannot hash PDFium DLL: 0x{:08X}", status as u32));
-        }
-    }
-    let mut digest = [0u8; 32];
-    // SAFETY: digest has the fixed 32-byte SHA-256 output length.
-    let status = unsafe { BCryptFinishHash(hash.0, digest.as_mut_ptr(), 32, 0) };
-    if status < 0 {
-        return Err(format!(
-            "Cannot finish SHA-256 hash: 0x{:08X}",
-            status as u32
-        ));
-    }
-    Ok(digest)
-}
-
-/// Verifies path shape, PE x64 header and pinned SHA-256 before loading the DLL.
-fn verify_library(path: &Path) -> Result<File, String> {
-    if !path.is_absolute() || path.as_os_str().to_string_lossy().starts_with(r"\\") {
-        return Err("Expected a trusted local absolute PDFium DLL path".into());
-    }
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1) // FILE_SHARE_READ, never WRITE or DELETE
-        .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
-        .open(path)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "PDFium DLL not found; place the verified x64 DLL next to rspdf.exe".into()
-            } else {
-                format!("Cannot access PDFium DLL: {error}")
-            }
-        })?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("Cannot inspect PDFium DLL: {error}"))?;
-    if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
-        return Err("PDFium DLL path is not a regular file".into());
-    }
-    if !(MIN_LIBRARY_BYTES..=MAX_LIBRARY_BYTES).contains(&metadata.len()) {
-        return Err(format!(
-            "PDFium DLL has unexpected size ({} bytes)",
-            metadata.len()
-        ));
-    }
-    let mut dos = [0u8; 64];
-    file.read_exact(&mut dos)
-        .map_err(|_| "PDFium DLL is truncated".to_string())?;
-    if &dos[0..2] != b"MZ" {
-        return Err("PDFium DLL is not a valid 64-bit Windows library".into());
-    }
-    let pe_offset = u64::from(u32::from_le_bytes([
-        dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f],
-    ]));
-    if pe_offset
-        .checked_add(6)
-        .is_none_or(|end| end > metadata.len())
-    {
-        return Err("PDFium DLL is not a valid 64-bit Windows library".into());
-    }
-    file.seek(SeekFrom::Start(pe_offset))
-        .map_err(|error| format!("Cannot read PDFium DLL: {error}"))?;
-    let mut header = [0u8; 6];
-    file.read_exact(&mut header)
-        .map_err(|_| "PDFium DLL is truncated".to_string())?;
-    if &header[0..4] != b"PE\0\0" || u16::from_le_bytes([header[4], header[5]]) != PE_MACHINE_AMD64
-    {
-        return Err("PDFium DLL is not a compatible 64-bit (x64) library".into());
-    }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| format!("Cannot read PDFium DLL: {error}"))?;
-    crate::startup_trace::mark("pdfium_sha256_begin");
-    let digest = sha256_reader(&mut file)?;
-    crate::startup_trace::mark("pdfium_sha256_end");
-    if digest != PDFIUM_SHA256 {
-        return Err(
-            "PDFium DLL failed the SHA-256 integrity check; use the verified 161.0.8206 x64 build"
-                .into(),
-        );
-    }
-    Ok(file)
-}
-
-struct Library(NonNull<c_void>);
-
-impl Library {
-    fn open(path: &Path) -> Result<Self, String> {
-        if !path.is_absolute() || path.as_os_str().to_string_lossy().starts_with(r"\\") {
-            return Err("Expected a trusted local absolute PDFium DLL path".into());
-        }
-        let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
-        if wide.contains(&0) {
-            return Err("Invalid PDFium DLL path".into());
-        }
-        wide.push(0);
-        // SAFETY: the path is NUL-terminated. Search dependencies in the
-        // explicit DLL directory and System32 only.
-        let module = unsafe {
-            LoadLibraryExW(
-                wide.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        };
-        NonNull::new(module)
-            .map(Self)
-            .ok_or_else(|| format!("Cannot load PDFium: {}", std::io::Error::last_os_error()))
-    }
-}
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        // SAFETY: all borrowed entry points have completed before unloading.
-        unsafe { FreeLibrary(self.0.as_ptr()) };
-    }
-}
-
 struct Session(unsafe extern "system" fn());
 
 impl Drop for Session {
@@ -520,17 +275,21 @@ impl Drop for Resource {
 
 macro_rules! symbol {
     ($library:expr, $name:ident, $type:ty) => {{
-        // SAFETY: the names and signatures are from PDFium's public C API.
-        let address = unsafe {
-            GetProcAddress(
-                $library.0.as_ptr(),
-                concat!(stringify!($name), "\0").as_ptr(),
-            )
-        };
+        let address = $library.symbol(
+            const {
+                match std::ffi::CStr::from_bytes_with_nul(
+                    concat!(stringify!($name), "\0").as_bytes(),
+                ) {
+                    Ok(name) => name,
+                    Err(_) => panic!("invalid export name"),
+                }
+            },
+        );
         if address.is_null() {
             return Err(concat!("Missing PDFium export ", stringify!($name)).into());
         }
-        // SAFETY: the loaded PDFium DLL provides the named function.
+        // SAFETY: the loaded PDFium library provides the named function and
+        // the signature comes from its public C API.
         unsafe { std::mem::transmute::<*const c_void, $type>(address) }
     }};
 }
@@ -606,6 +365,8 @@ impl NativeEngine {
         verify_library(&self.dll).map(drop)
     }
 
+    /// Preloads the library for the auxiliary process, which is Windows-only.
+    #[cfg(windows)]
     pub(crate) fn prepare(&self) -> Result<Rc<Runtime>, PdfError> {
         Runtime::get(&self.dll, &Cancellation::default())
     }
@@ -700,7 +461,7 @@ impl NativeEngine {
         let save = symbol!(
             library,
             FPDF_SaveAsCopy,
-            unsafe extern "system" fn(Handle, *mut FileWrite, u32) -> i32
+            unsafe extern "system" fn(Handle, *mut FileWrite, c_ulong) -> i32
         );
         // SAFETY: creates an empty document owned by PDFium.
         let raw = unsafe { create() };
@@ -816,13 +577,13 @@ impl NativeEngine {
         let permissions = symbol!(
             library,
             FPDF_GetDocPermissions,
-            unsafe extern "system" fn(Handle) -> u32
+            unsafe extern "system" fn(Handle) -> c_ulong
         );
         let close = symbol!(library, FPDF_CloseDocument, Close);
         let error = symbol!(
             library,
             FPDF_GetLastError,
-            unsafe extern "system" fn() -> u32
+            unsafe extern "system" fn() -> c_ulong
         );
 
         // SAFETY: guard serializes global PDFium state; the input bytes remain
@@ -1199,9 +960,9 @@ impl NativeDocument {
             || !height.is_finite()
             || width < 1.0
             || height < 1.0
-            || width > f64::from(crate::encode::MAX_EXPORT_SIDE)
-            || height > f64::from(crate::encode::MAX_EXPORT_SIDE)
-            || width * height > crate::encode::MAX_EXPORT_PIXELS as f64
+            || width > f64::from(raster::MAX_EXPORT_SIDE)
+            || height > f64::from(raster::MAX_EXPORT_SIDE)
+            || width * height > raster::MAX_EXPORT_PIXELS as f64
         {
             return Err(PdfError::Render(
                 "Page at this DPI exceeds export limits".into(),
@@ -1329,23 +1090,15 @@ impl NativeDocument {
     }
 
     fn last_error(&self) -> u32 {
-        // SAFETY: the library is already loaded; looking up an export has no
-        // side effects and the pointer does not escape.
-        let address = unsafe {
-            GetProcAddress(
-                self.runtime.library.0.as_ptr(),
-                c"FPDF_GetLastError".as_ptr().cast(),
-            )
-        };
+        let address = self.runtime.library.symbol(c"FPDF_GetLastError");
         if address.is_null() {
             return 0;
         }
-        // SAFETY: FPDF_GetLastError is `unsigned long FPDF_GetLastError(void)`
-        // on Windows (unsigned long is 32 bits).
-        let error: unsafe extern "system" fn() -> u32 =
+        // SAFETY: FPDF_GetLastError is `unsigned long FPDF_GetLastError(void)`.
+        let error: unsafe extern "system" fn() -> c_ulong =
             unsafe { std::mem::transmute::<*const c_void, _>(address) };
         // SAFETY: reading the thread-local PDFium error code has no inputs.
-        unsafe { error() }
+        unsafe { error() as u32 }
     }
 
     fn validated_indices(&self, indices: &[u32]) -> Result<Vec<i32>, PdfError> {
@@ -1767,7 +1520,7 @@ impl PdfDocument for NativeDocument {
         let get_string = symbol!(
             library,
             FPDFAnnot_GetStringValue,
-            unsafe extern "system" fn(Handle, *const c_char, *mut u16, u32) -> u32
+            unsafe extern "system" fn(Handle, *const c_char, *mut u16, c_ulong) -> c_ulong
         );
         let to_device = symbol!(
             library,
@@ -1918,7 +1671,7 @@ impl PdfDocument for NativeDocument {
                             annot.get(),
                             c"Contents".as_ptr().cast(),
                             buffer.as_mut_ptr(),
-                            (buffer.len() * 2) as u32,
+                            (buffer.len() * 2) as c_ulong,
                         )
                     };
                     let take = (written as usize / 2).min(buffer.len());
@@ -1939,7 +1692,7 @@ impl PdfDocument for NativeDocument {
                                 annot.get(),
                                 c"Subj".as_ptr().cast(),
                                 buffer.as_mut_ptr(),
-                                (buffer.len() * 2) as u32,
+                                (buffer.len() * 2) as c_ulong,
                             )
                         };
                         let take = (written as usize / 2).min(buffer.len());
@@ -2651,12 +2404,12 @@ impl PdfDocument for NativeDocument {
         let field_name = symbol!(
             library,
             FPDFAnnot_GetFormFieldName,
-            unsafe extern "system" fn(Handle, Handle, *mut u16, u32) -> u32
+            unsafe extern "system" fn(Handle, Handle, *mut u16, c_ulong) -> c_ulong
         );
         let field_value = symbol!(
             library,
             FPDFAnnot_GetFormFieldValue,
-            unsafe extern "system" fn(Handle, Handle, *mut u16, u32) -> u32
+            unsafe extern "system" fn(Handle, Handle, *mut u16, c_ulong) -> c_ulong
         );
         let field_flags = symbol!(
             library,
@@ -2681,7 +2434,7 @@ impl PdfDocument for NativeDocument {
         let option_label = symbol!(
             library,
             FPDFAnnot_GetOptionLabel,
-            unsafe extern "system" fn(Handle, Handle, i32, *mut u16, u32) -> u32
+            unsafe extern "system" fn(Handle, Handle, i32, *mut u16, c_ulong) -> c_ulong
         );
         let option_selected = symbol!(
             library,
@@ -3446,12 +3199,11 @@ impl PdfDocument for NativeDocument {
                 bottom_up[row * new_w * 4..(row + 1) * new_w * 4]
                     .copy_from_slice(&scaled[source_row * new_w * 4..(source_row + 1) * new_w * 4]);
             }
-            let bytes =
-                crate::encode::encode_jpeg_memory(new_w as i32, new_h as i32, &bottom_up, quality)
-                    .map_err(PdfError::Backend)?;
+            let bytes = encode_jpeg_memory(new_w as i32, new_h as i32, &bottom_up, quality)
+                .map_err(PdfError::Backend)?;
             let mut jpeg_source = JpegSource { data: &bytes };
             let mut access = JpegFileAccess {
-                file_len: bytes.len() as u32,
+                file_len: bytes.len() as c_ulong,
                 get_block: jpeg_get_block,
                 param: (&mut jpeg_source as *mut JpegSource<'_>).cast(),
             };
@@ -4128,7 +3880,7 @@ impl PdfDocument for NativeDocument {
             } else {
                 let mut source = JpegSource { data };
                 let mut access = JpegFileAccess {
-                    file_len: data.len() as u32,
+                    file_len: data.len() as c_ulong,
                     get_block: jpeg_get_block,
                     param: (&mut source as *mut JpegSource<'_>).cast(),
                 };
@@ -4241,7 +3993,7 @@ impl PdfDocument for NativeDocument {
         let get_text = symbol!(
             library,
             FPDFTextObj_GetText,
-            unsafe extern "system" fn(Handle, Handle, *mut u16, u32) -> u32
+            unsafe extern "system" fn(Handle, Handle, *mut u16, c_ulong) -> c_ulong
         );
         let get_font = symbol!(
             library,
@@ -4359,7 +4111,7 @@ impl PdfDocument for NativeDocument {
                                 raw,
                                 text_page.get(),
                                 buffer.as_mut_ptr(),
-                                (buffer.len() * 2) as u32,
+                                (buffer.len() * 2) as c_ulong,
                             )
                         } as usize;
                         let take = (written / 2).min(buffer.len());
@@ -5531,22 +5283,16 @@ impl PdfDocument for NativeDocument {
         }
         let handle = self.load_page(page, cancel)?;
         let library = &self.runtime.library;
-        // FPDFPage_SetRotation(FPDF_PAGE, int) -> FPDF_BOOL; 0..3 clockwise
+        // FPDFPage_SetRotation(FPDF_PAGE, int) -> void; 0..3 clockwise
         // quarter turns as documented in fpdf_edit.h.
         let rotate = symbol!(
             library,
             FPDFPage_SetRotation,
-            unsafe extern "system" fn(Handle, i32) -> i32
+            unsafe extern "system" fn(Handle, i32)
         );
         // SAFETY: the page was loaded from the live document and is closed
         // before the document is mutated further.
-        let ok = unsafe { rotate(handle.get(), i32::from(quarter_turns)) };
-        if ok == 0 {
-            return Err(PdfError::Backend(format!(
-                "PDFium could not rotate the page (error {})",
-                self.last_error()
-            )));
-        }
+        unsafe { rotate(handle.get(), i32::from(quarter_turns)) };
         cancel.check()?;
         Ok(())
     }
@@ -5694,7 +5440,7 @@ impl PdfDocument for NativeDocument {
         let save = symbol!(
             library,
             FPDF_SaveAsCopy,
-            unsafe extern "system" fn(Handle, *mut FileWrite, u32) -> i32
+            unsafe extern "system" fn(Handle, *mut FileWrite, c_ulong) -> i32
         );
         // SAFETY: creates an empty document owned by PDFium.
         let raw = unsafe { create() };
@@ -5763,7 +5509,7 @@ impl PdfDocument for NativeDocument {
         let save = symbol!(
             library,
             FPDF_SaveAsCopy,
-            unsafe extern "system" fn(Handle, *mut FileWrite, u32) -> i32
+            unsafe extern "system" fn(Handle, *mut FileWrite, c_ulong) -> i32
         );
         let mut target = CopyWriter {
             interface: FileWrite {
@@ -5794,7 +5540,7 @@ impl PdfDocument for NativeDocument {
 }
 
 fn form_option_string(
-    get_string: unsafe extern "system" fn(Handle, Handle, i32, *mut u16, u32) -> u32,
+    get_string: unsafe extern "system" fn(Handle, Handle, i32, *mut u16, c_ulong) -> c_ulong,
     form: Handle,
     annot: Handle,
     option: i32,
@@ -5819,7 +5565,7 @@ fn form_option_string(
 }
 
 fn form_string(
-    get_string: unsafe extern "system" fn(Handle, Handle, *mut u16, u32) -> u32,
+    get_string: unsafe extern "system" fn(Handle, Handle, *mut u16, c_ulong) -> c_ulong,
     form: Handle,
     annot: Handle,
 ) -> Option<String> {
@@ -5843,7 +5589,7 @@ fn form_string(
 }
 
 fn annot_string(
-    get_string: unsafe extern "system" fn(Handle, *const c_char, *mut u16, u32) -> u32,
+    get_string: unsafe extern "system" fn(Handle, *const c_char, *mut u16, c_ulong) -> c_ulong,
     annot: Handle,
     key: &std::ffi::CStr,
 ) -> Option<String> {
@@ -5859,7 +5605,7 @@ fn annot_string(
             annot,
             key.as_ptr(),
             buffer.as_mut_ptr(),
-            (buffer.len() * 2) as u32,
+            (buffer.len() * 2) as c_ulong,
         )
     };
     let take = (written as usize / 2).min(buffer.len());
@@ -6211,21 +5957,11 @@ fn object_fill(raw: Handle, library: &Library) -> Option<AnnotationColor> {
 }
 
 fn style_size_available(library: &Library) -> bool {
-    // SAFETY: the export name is terminated and the library is live.
-    !unsafe {
-        GetProcAddress(
-            library.0.as_ptr(),
-            c"FPDFTextObj_SetFontSize".as_ptr().cast(),
-        )
-    }
-    .is_null()
+    !library.symbol(c"FPDFTextObj_SetFontSize").is_null()
 }
 
 fn text_style_capabilities(raw: Handle, library: &Library, text: Option<&str>) -> u8 {
-    let has = |name: &std::ffi::CStr| {
-        // SAFETY: the export comes from the live PDFium DLL.
-        !unsafe { GetProcAddress(library.0.as_ptr(), name.as_ptr().cast()) }.is_null()
-    };
+    let has = |name: &std::ffi::CStr| !library.symbol(name).is_null();
     let mut flags = if style_size_available(library) {
         TextStyleEdit::SIZE
     } else {
@@ -6428,7 +6164,7 @@ fn read_text_object(raw: Handle, page: Handle, library: &Library) -> Result<Stri
     let get_text = symbol!(
         library,
         FPDFTextObj_GetText,
-        unsafe extern "system" fn(Handle, Handle, *mut u16, u32) -> u32
+        unsafe extern "system" fn(Handle, Handle, *mut u16, c_ulong) -> c_ulong
     );
     // SAFETY: raw and text_page are live; null query returns required bytes.
     let required = unsafe { get_text(raw, text_page.get(), null_mut(), 0) } as usize;
@@ -6447,7 +6183,7 @@ fn read_text_object(raw: Handle, page: Handle, library: &Library) -> Result<Stri
             raw,
             text_page.get(),
             buffer.as_mut_ptr(),
-            (buffer.len() * 2) as u32,
+            (buffer.len() * 2) as c_ulong,
         )
     } as usize;
     let take = (written / 2).min(buffer.len());
@@ -6643,12 +6379,12 @@ fn rebuild_appearance(annot: Handle, library: &Library) -> Result<(), PdfError> 
         let ink_count = symbol!(
             library,
             FPDFAnnot_GetInkListCount,
-            unsafe extern "system" fn(Handle) -> u32
+            unsafe extern "system" fn(Handle) -> c_ulong
         );
         let ink_path = symbol!(
             library,
             FPDFAnnot_GetInkListPath,
-            unsafe extern "system" fn(Handle, u32, *mut FsPointF, u32) -> u32
+            unsafe extern "system" fn(Handle, c_ulong, *mut FsPointF, c_ulong) -> c_ulong
         );
         let count = unsafe { ink_count(annot) };
         if count == 0 || count > 64 {
@@ -6665,7 +6401,8 @@ fn rebuild_appearance(annot: Handle, library: &Library) -> Result<(), PdfError> 
             let mut buffer = vec![FsPointF { x: 0.0, y: 0.0 }; points];
             // SAFETY: buffer has room for `points` FS_POINTF values.
             let written =
-                unsafe { ink_path(annot, path_index, buffer.as_mut_ptr(), points as u32) } as usize;
+                unsafe { ink_path(annot, path_index, buffer.as_mut_ptr(), points as c_ulong) }
+                    as usize;
             if written == 0 {
                 return Ok(());
             }
@@ -6744,12 +6481,12 @@ fn set_annotation_border_width(
     let ink_count = symbol!(
         library,
         FPDFAnnot_GetInkListCount,
-        unsafe extern "system" fn(Handle) -> u32
+        unsafe extern "system" fn(Handle) -> c_ulong
     );
     let ink_path = symbol!(
         library,
         FPDFAnnot_GetInkListPath,
-        unsafe extern "system" fn(Handle, u32, *mut FsPointF, u32) -> u32
+        unsafe extern "system" fn(Handle, c_ulong, *mut FsPointF, c_ulong) -> c_ulong
     );
     let count = unsafe { ink_count(annot.get()) };
     let mut rebuild = (1..=64).contains(&count);
@@ -6767,9 +6504,14 @@ fn set_annotation_border_width(
             }
             let mut buffer = vec![FsPointF { x: 0.0, y: 0.0 }; points];
             // SAFETY: buffer has room for `points` FS_POINTF values.
-            let written =
-                unsafe { ink_path(annot.get(), path_index, buffer.as_mut_ptr(), points as u32) }
-                    as usize;
+            let written = unsafe {
+                ink_path(
+                    annot.get(),
+                    path_index,
+                    buffer.as_mut_ptr(),
+                    points as c_ulong,
+                )
+            } as usize;
             if written == 0 {
                 rebuild = false;
                 break;
@@ -6833,7 +6575,7 @@ fn set_annotation_border_width(
     let get_string = symbol!(
         library,
         FPDFAnnot_GetStringValue,
-        unsafe extern "system" fn(Handle, *const c_char, *mut u16, u32) -> u32
+        unsafe extern "system" fn(Handle, *const c_char, *mut u16, c_ulong) -> c_ulong
     );
     let contents = annot_string(get_string, annot.get(), c"Contents");
     let subject = annot_string(get_string, annot.get(), c"Subj");
@@ -6973,12 +6715,12 @@ fn set_annotation_border_width(
 /// `FPDFAnnot_GetColor` cannot (the annotation has `/AP`).
 fn appearance_color(annot: Handle, library: &Library) -> Option<AnnotationColor> {
     // SAFETY: documented export name from fpdf_annot.h.
-    let address = unsafe { GetProcAddress(library.0.as_ptr(), c"FPDFAnnot_GetAP".as_ptr().cast()) };
+    let address = library.symbol(c"FPDFAnnot_GetAP");
     if address.is_null() {
         return None;
     }
     // SAFETY: signature matches FPDFAnnot_GetAP in fpdf_annot.h.
-    let get_ap: unsafe extern "system" fn(Handle, i32, *mut u16, u32) -> u32 =
+    let get_ap: unsafe extern "system" fn(Handle, i32, *mut u16, c_ulong) -> c_ulong =
         unsafe { std::mem::transmute::<*const c_void, _>(address) };
     // SAFETY: live annotation; null buffer returns the required byte length.
     let required = unsafe { get_ap(annot, 0, std::ptr::null_mut(), 0) } as usize;
@@ -6988,7 +6730,7 @@ fn appearance_color(annot: Handle, library: &Library) -> Option<AnnotationColor>
     let mut buffer = vec![0u16; required.div_ceil(2) + 1];
     // SAFETY: buffer has at least `required` bytes.
     let written =
-        unsafe { get_ap(annot, 0, buffer.as_mut_ptr(), (buffer.len() * 2) as u32) } as usize;
+        unsafe { get_ap(annot, 0, buffer.as_mut_ptr(), (buffer.len() * 2) as c_ulong) } as usize;
     let take = (written / 2).min(buffer.len());
     let end = buffer[..take]
         .iter()
@@ -7056,20 +6798,7 @@ fn parse_appearance_color(content: &str) -> Option<AnnotationColor> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn folder(name: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let folder = std::env::temp_dir().join(format!(
-            "rspdf-pdfium-{name}-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&folder).expect("temporary folder");
-        folder
-    }
+    use crate::pdfium_loader::tests::folder;
 
     #[test]
     fn parses_colors_from_appearance_streams() {
@@ -7085,63 +6814,6 @@ mod tests {
         let cmyk = parse_appearance_color("0 1 1 0 k").unwrap();
         assert_eq!((cmyk.red, cmyk.green, cmyk.blue), (255, 0, 0));
         assert!(parse_appearance_color("q 1 0 0 1 0 0 cm Q").is_none());
-    }
-
-    #[test]
-    fn sha256_reader_matches_known_vector() {
-        let digest = sha256_reader(&mut &[][..]).expect("empty hash");
-        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(
-            hex,
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-    }
-
-    #[test]
-    fn rejects_missing_incompatible_and_wrong_hash_dlls() {
-        let folder = folder("verify");
-        let missing = folder.join("missing.dll");
-        let error = verify_library(&missing).unwrap_err();
-        assert!(error.contains("not found"), "{error}");
-
-        assert!(
-            verify_library(Path::new("pdfium.dll"))
-                .unwrap_err()
-                .contains("absolute")
-        );
-
-        let text = folder.join("text.dll");
-        std::fs::write(&text, vec![b'x'; 4096]).unwrap();
-        let error = verify_library(&text).unwrap_err();
-        assert!(error.contains("64-bit"), "{error}");
-
-        let mut pe = vec![0u8; 4096];
-        pe[0..2].copy_from_slice(b"MZ");
-        pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
-        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
-        pe[0x44..0x46].copy_from_slice(&0x014cu16.to_le_bytes());
-        let x86 = folder.join("x86.dll");
-        std::fs::write(&x86, &pe).unwrap();
-        let error = verify_library(&x86).unwrap_err();
-        assert!(error.contains("64-bit"), "{error}");
-
-        pe[0x44..0x46].copy_from_slice(&PE_MACHINE_AMD64.to_le_bytes());
-        let fake = folder.join("fake-x64.dll");
-        std::fs::write(&fake, &pe).unwrap();
-        let error = verify_library(&fake).unwrap_err();
-        assert!(error.contains("SHA-256"), "{error}");
-
-        let tiny = folder.join("tiny.dll");
-        std::fs::write(&tiny, b"MZ").unwrap();
-        let error = verify_library(&tiny).unwrap_err();
-        assert!(error.contains("unexpected size"), "{error}");
-
-        pe[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
-        std::fs::write(&fake, &pe).unwrap();
-        let error = verify_library(&fake).unwrap_err();
-        assert!(error.contains("64-bit"), "{error}");
-
-        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -7631,6 +7303,173 @@ mod tests {
     }
 
     /// Counts colored pixels in the inserted image rectangle at 420x320.
+    /// Builds a small PDF in memory: one page with text, a red square, a text
+    /// field and a combo box. Needs no fixture files.
+    fn synthetic_pdf() -> Vec<u8> {
+        let content = "BT /F1 24 Tf 20 250 Td (Hello RSPDF) Tj ET\n1 0 0 rg 20 20 100 100 re f";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R] \
+             /DR << /Font << /F1 5 0 R >> >> /DA (/F1 12 Tf 0 g) >> >>"
+                .to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R 7 0 R] >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (city) /V (Bogota) \
+             /Rect [20 200 180 220] /F 4 /P 3 0 R /DA (/F1 12 Tf 0 g) >>"
+                .to_string(),
+            "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (size) /V (Large) \
+             /Opt [(Small) (Large)] /Rect [20 160 180 180] /F 4 /P 3 0 R /DA (/F1 12 Tf 0 g) >>"
+                .to_string(),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        let size = objects.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+                .as_bytes(),
+        );
+        pdf
+    }
+
+    /// 16x16 black grayscale JPEG.
+    #[rustfmt::skip]
+    const BLACK_JPEG: [u8; 161] = [
+        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+        0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x1b, 0x12, 0x14, 0x17, 0x14, 0x11, 0x1b,
+        0x17, 0x16, 0x17, 0x1e, 0x1c, 0x1b, 0x20, 0x28, 0x42, 0x2b, 0x28, 0x25, 0x25, 0x28, 0x51, 0x3a,
+        0x3d, 0x30, 0x42, 0x60, 0x55, 0x65, 0x64, 0x5f, 0x55, 0x5d, 0x5b, 0x6a, 0x78, 0x99, 0x81, 0x6a,
+        0x71, 0x90, 0x73, 0x5b, 0x5d, 0x85, 0xb5, 0x86, 0x90, 0x9e, 0xa3, 0xab, 0xad, 0xab, 0x67, 0x80,
+        0xbc, 0xc9, 0xba, 0xa6, 0xc7, 0x99, 0xa8, 0xab, 0xa4, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10,
+        0x00, 0x10, 0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x15, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0xff, 0xc4, 0x00,
+        0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x99, 0x01, 0xff,
+        0xd9,
+    ];
+
+    /// Returns the BGR value at normalized displayed-page coordinates.
+    fn pixel(frame: &Frame, x: f64, y: f64) -> [u8; 3] {
+        let (width, height) = (frame.width as usize, frame.height as usize);
+        let column = (x * width as f64) as usize;
+        let row = height - 1 - (y * height as f64) as usize;
+        let offset = (row * width + column) * 4;
+        frame.pixels[offset..offset + 3].try_into().unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires the operator-supplied verified PDFium library"]
+    fn synthetic_document_opens_renders_edits_and_survives_save() {
+        let library = std::env::var_os("RSPDF_PDFIUM_DLL").expect("verified PDFium library");
+        let engine = NativeEngine::new(library);
+        let cancel = Cancellation::default();
+        let folder = folder("synthetic");
+        let source = folder.join("source.pdf");
+        std::fs::write(&source, synthetic_pdf()).unwrap();
+
+        let mut document = engine.open(&source, &cancel).unwrap();
+        assert_eq!(document.page_count(), Some(1));
+        let frame = document.render_at_width(0, 400, &cancel).unwrap();
+        assert_eq!((frame.width, frame.height), (400, 600));
+        assert_eq!(pixel(&frame, 0.3, 0.8), [0, 0, 255], "red square");
+        assert_eq!(pixel(&frame, 0.9, 0.9), [255, 255, 255], "blank paper");
+        let text = document.extract_text(0, &cancel).unwrap();
+        assert!(text.contains("Hello RSPDF"), "{text:?}");
+
+        let fields = document.list_form_fields(0, &cancel).unwrap();
+        assert_eq!(fields.len(), 2);
+        assert_eq!((&*fields[0].name, &*fields[0].value), ("city", "Bogota"));
+        assert_eq!((&*fields[1].name, &*fields[1].value), ("size", "Large"));
+        assert_eq!(fields[1].options, ["Small", "Large"]);
+
+        let note = "Revisi\u{f3}n \u{1f600}";
+        let rect = TextRect {
+            left: 0.1,
+            top: 0.1,
+            right: 0.5,
+            bottom: 0.2,
+        };
+        document
+            .add_annotation(
+                0,
+                AnnotationKind::Highlight,
+                AnnotationColor::YELLOW,
+                &[rect],
+                Some(note),
+                None,
+                &cancel,
+            )
+            .unwrap();
+        let stroke = AnnotationStroke {
+            width: 3.0,
+            paths: vec![
+                vec![(0.1, 0.5), (0.3, 0.55), (0.5, 0.5)],
+                vec![(0.1, 0.6), (0.5, 0.6)],
+            ],
+        };
+        document
+            .add_annotation(
+                0,
+                AnnotationKind::Ink,
+                AnnotationColor::BLUE,
+                &[],
+                None,
+                Some(&stroke),
+                &cancel,
+            )
+            .unwrap();
+        document
+            .insert_image(0, &BLACK_JPEG, 0.7, 0.7, 0.2, 0.1, &cancel)
+            .unwrap();
+        document.set_page_rotation(0, 1, &cancel).unwrap();
+        assert_eq!(document.page_rotation(0, &cancel).unwrap(), 1);
+        document.set_page_rotation(0, 0, &cancel).unwrap();
+
+        let mut saved = Vec::new();
+        document.save_as_copy(&mut saved, &cancel).unwrap();
+        let copy = folder.join("copy.pdf");
+        std::fs::write(&copy, &saved).unwrap();
+        let mut reopened = engine.open(&copy, &cancel).unwrap();
+        let annotations = reopened.list_annotations(&cancel).unwrap();
+        let find = |kind| {
+            annotations
+                .iter()
+                .find(|annotation| annotation.kind == kind)
+        };
+        assert_eq!(
+            find(AnnotationKind::Highlight).expect("highlight").contents,
+            note
+        );
+        assert!(find(AnnotationKind::Ink).is_some(), "ink annotation");
+        let frame = reopened.render_at_width(0, 400, &cancel).unwrap();
+        assert_eq!(pixel(&frame, 0.8, 0.75), [0, 0, 0], "inserted JPEG");
+        assert_eq!(pixel(&frame, 0.3, 0.8), [0, 0, 255], "red square");
+
+        let corrupt = folder.join("corrupt.pdf");
+        std::fs::write(&corrupt, b"%PDF-1.7\nnot a document").unwrap();
+        assert!(matches!(
+            engine.open(&corrupt, &cancel),
+            Err(PdfError::InvalidDocument(_))
+        ));
+        drop(reopened);
+        drop(document);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     fn colored_pixels_in_image(frame: &Frame) -> usize {
         let width = u32::try_from(frame.width).expect("frame width");
         let mut count = 0;
